@@ -1,0 +1,6 @@
+Dependency Resoultion: Fix issue so if you get IRIS it requires Sodium some version to minimum.
+bug: if a newer sodium version is already installed it skips that and installs a older version.
+
+Fix: when getting Dependency check Dependency page and see if any mods (any version) does already exist in the instance. if not install the Dependency
+
+* Note: should install a latest version of Dependency not the minimum supported!
