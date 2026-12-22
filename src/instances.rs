@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub enum LoaderKind {
     Vanilla,
     Fabric,
+    Quilt,
     NeoForge,
 }
 
@@ -16,6 +17,7 @@ impl LoaderKind {
         match self {
             LoaderKind::Vanilla => "Vanilla",
             LoaderKind::Fabric => "Fabric",
+            LoaderKind::Quilt => "Quilt",
             LoaderKind::NeoForge => "NeoForge",
         }
     }
@@ -33,6 +35,8 @@ pub struct Instance {
     pub mc_version: String,
     /// Empty for Vanilla. Holds the Fabric loader version otherwise.
     pub fabric_loader: String,
+    /// Empty unless the instance uses Quilt.
+    pub quilt_loader: String,
     /// Empty unless the instance uses NeoForge.
     pub neoforge_version: String,
     pub jvm_args: String,
@@ -64,13 +68,24 @@ impl Instance {
         !self.fabric_loader.is_empty()
     }
 
+    pub fn is_quilt(&self) -> bool {
+        !self.quilt_loader.is_empty()
+    }
+
     pub fn is_neoforge(&self) -> bool {
         !self.neoforge_version.is_empty()
+    }
+
+    /// True when the instance can load mods.
+    pub fn is_modded(&self) -> bool {
+        self.is_fabric() || self.is_quilt() || self.is_neoforge()
     }
 
     pub fn loader(&self) -> LoaderKind {
         if self.is_fabric() {
             LoaderKind::Fabric
+        } else if self.is_quilt() {
+            LoaderKind::Quilt
         } else if self.is_neoforge() {
             LoaderKind::NeoForge
         } else {
@@ -84,6 +99,8 @@ impl Instance {
         }
         if self.is_fabric() {
             format!("Minecraft {}  |  Fabric loader {}", self.mc_version, self.fabric_loader)
+        } else if self.is_quilt() {
+            format!("Minecraft {}  |  Quilt loader {}", self.mc_version, self.quilt_loader)
         } else if self.is_neoforge() {
             format!("Minecraft {}  |  NeoForge {}", self.mc_version, self.neoforge_version)
         } else {
@@ -95,6 +112,8 @@ impl Instance {
     pub fn profile_id(&self) -> String {
         if self.is_fabric() {
             format!("fabric-loader-{}-{}", self.fabric_loader, self.mc_version)
+        } else if self.is_quilt() {
+            format!("quilt-loader-{}-{}", self.quilt_loader, self.mc_version)
         } else if self.is_neoforge() {
             format!("neoforge-{}", self.neoforge_version)
         } else {
@@ -114,6 +133,7 @@ impl Instance {
             icon: map.get("iconKey").cloned().unwrap_or_else(|| "default".to_string()),
             mc_version: String::new(),
             fabric_loader: String::new(),
+            quilt_loader: String::new(),
             neoforge_version: String::new(),
             jvm_args: map.get("JvmArgs").cloned().unwrap_or_default(),
             game_args: map.get("GameArgs").cloned().unwrap_or_default(),
@@ -143,6 +163,7 @@ impl Instance {
                         match uid {
                             "net.minecraft" => inst.mc_version = ver.to_string(),
                             "net.fabricmc.fabric-loader" => inst.fabric_loader = ver.to_string(),
+                            "org.quiltmc.quilt-loader" => inst.quilt_loader = ver.to_string(),
                             "net.neoforged" => inst.neoforge_version = ver.to_string(),
                             _ => {}
                         }
@@ -199,6 +220,12 @@ impl Instance {
             components.push(json!({
                 "uid": "net.fabricmc.fabric-loader",
                 "version": self.fabric_loader
+            }));
+        }
+        if self.is_quilt() {
+            components.push(json!({
+                "uid": "org.quiltmc.quilt-loader",
+                "version": self.quilt_loader
             }));
         }
         if self.is_neoforge() {
@@ -282,6 +309,7 @@ pub fn create_instance(
         icon: icon.to_string(),
         mc_version: String::new(),
         fabric_loader: String::new(),
+        quilt_loader: String::new(),
         neoforge_version: String::new(),
         jvm_args: String::new(),
         game_args: String::new(),

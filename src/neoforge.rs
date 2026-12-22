@@ -74,9 +74,10 @@ pub fn install(
     tx: &Sender<Event>,
     key: &str,
     base: f32,
+    scale: f32,
 ) -> Result<(), String> {
     let p = |status: &str, f: f32| {
-        mojang::progress(tx, key, status, base + (1.0 - base) * f.clamp(0.0, 1.0))
+        mojang::progress(tx, key, status, base + scale * f.clamp(0.0, 1.0))
     };
     if java_path.is_empty() || !Path::new(java_path).is_file() {
         return Err("NeoForge needs Java 21 or newer. Set the Java path in Settings.".to_string());

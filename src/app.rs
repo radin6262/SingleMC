@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use egui::Color32;
@@ -14,9 +14,11 @@ use crate::http;
 use crate::instances::{self, Instance, LoaderKind};
 use crate::java::{self, DetectedJava};
 use crate::launch::{self, LaunchRequest};
+use crate::modpack;
 use crate::modrinth;
 use crate::mojang::{self, VersionManifest};
 use crate::neoforge;
+use crate::quilt;
 use crate::paths::Dirs;
 use crate::settings::Settings;
 use crate::ui;
@@ -33,6 +35,13 @@ pub enum Event {
     ModProgress { project_id: String, status: String, frac: f32 },
     ModIcon { url: String, result: Result<Vec<u8>, String> },
     ModInstall { project_id: String, key: String, result: Result<(String, Vec<String>), String> },
+    PackReady { project_id: String, path: PathBuf, result: Result<(), String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExploreKind {
+    Mod,
+    Modpack,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +56,7 @@ pub struct OpenProject {
 
 #[derive(Clone, Debug)]
 pub struct ExploreState {
+    pub mode: ExploreKind,
     pub query: String,
     pub target: Option<String>,
     pub seq: u64,
@@ -66,6 +76,7 @@ pub struct ExploreState {
 impl Default for ExploreState {
     fn default() -> Self {
         ExploreState {
+            mode: ExploreKind::Mod,
             query: String::new(),
             target: None,
             seq: 0,
@@ -102,6 +113,14 @@ pub struct LogLine {
     pub color: Option<Color32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionTab {
+    Release,
+    Snapshot,
+    Old,
+    All,
+}
+
 #[derive(Clone, Debug)]
 pub struct CreateDialog {
     pub name: String,
@@ -110,6 +129,17 @@ pub struct CreateDialog {
     pub query: String,
     pub version: String,
     pub loader: LoaderKind,
+    pub version_tab: VersionTab,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModpackDialog {
+    pub path: PathBuf,
+    pub name: String,
+    pub mc_version: String,
+    pub loader: LoaderKind,
+    pub loader_version: String,
+    pub files: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -139,11 +169,13 @@ pub enum Dialog {
     None,
     Create(CreateDialog),
     ModFile(ModFileDialog),
+    Modpack(ModpackDialog),
     GlobalSettings(Settings),
     Accounts { input: String, editing: Option<String>, error: Option<String> },
     InstanceSettings(InstanceSettingsDialog),
     Delete { key: String },
     DeleteWorld { key: String, name: String, dir: PathBuf },
+    CrashReport { key: String, title: String, dir: PathBuf, text: String },
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +212,8 @@ pub struct App {
     pub logs: HashMap<String, VecDeque<LogLine>>,
     pub log_files: HashMap<String, File>,
     pub running: HashMap<String, u32>,
+    /// Start time of each running game, used to find new crash reports.
+    pub launched_at: HashMap<String, SystemTime>,
     pub installs: HashMap<String, InstallState>,
     pub manifest: Option<VersionManifest>,
     pub manifest_loading: bool,
@@ -194,6 +228,8 @@ pub struct App {
     pub icon_failed: HashSet<String>,
     pub worlds: Vec<WorldEntry>,
     pub worlds_for: Option<String>,
+    pub mods: Vec<modrinth::ModListEntry>,
+    pub mods_for: Option<String>,
     pub explore_open: bool,
     pub explore: ExploreState,
     pub tx: Sender<Event>,
@@ -228,6 +264,7 @@ impl App {
             logs: HashMap::new(),
             log_files: HashMap::new(),
             running: HashMap::new(),
+            launched_at: HashMap::new(),
             installs: HashMap::new(),
             manifest,
             manifest_loading,
@@ -242,6 +279,8 @@ impl App {
             icon_failed: HashSet::new(),
             worlds: Vec::new(),
             worlds_for: None,
+            mods: Vec::new(),
+            mods_for: None,
             explore_open: false,
             explore: ExploreState::default(),
             tx,
@@ -287,6 +326,9 @@ impl App {
                             }
                         }
                         instances::sort_instances(&mut self.instances);
+                        if self.mods_for.as_deref() == Some(key.as_str()) {
+                            self.mods_for = None;
+                        }
                         self.push_log(&key, "Version files are installed.".to_string(), Some(ui::GREEN));
                     }
                     Err(e) => {
@@ -307,6 +349,7 @@ impl App {
                 Event::Exited { key, code } => {
                     self.running.remove(&key);
                     self.log_files.remove(&key);
+                    let started = self.launched_at.remove(&key);
                     let (line, color) = match code {
                         Some(0) => ("Game exited.".to_string(), Some(ui::GREEN)),
                         Some(c) => (format!("Game exited with code {c}."), Some(ui::RED)),
@@ -314,6 +357,37 @@ impl App {
                     };
                     self.status = line.clone();
                     self.push_log(&key, line, color);
+                    if !matches!(code, Some(0)) {
+                        if let (Some(started), Some(inst)) = (
+                            started,
+                            self.instances.iter().find(|i| i.key == key).cloned(),
+                        ) {
+                            if let Some(path) = newest_crash_log(&inst, started) {
+                                let text = fs::read_to_string(&path).unwrap_or_else(|e| {
+                                    format!("Cannot read the crash report: {e}")
+                                });
+                                let title = path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "Crash report".to_string());
+                                let dir = path
+                                    .parent()
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_else(|| inst.minecraft_dir());
+                                self.push_log(
+                                    &key,
+                                    format!("Crash report: {}", path.display()),
+                                    Some(ui::RED),
+                                );
+                                self.dialog = Dialog::CrashReport {
+                                    key: key.clone(),
+                                    title,
+                                    dir,
+                                    text,
+                                };
+                            }
+                        }
+                    }
                 }
                 Event::Manifest(res) => {
                     self.manifest_loading = false;
@@ -337,7 +411,7 @@ impl App {
                         self.explore.searched = true;
                         match result {
                             Ok(r) => {
-                                self.status = format!("Found {} mods on Modrinth.", r.total_hits);
+                                self.status = format!("Found {} results on Modrinth.", r.total_hits);
                                 self.explore.results = r.hits;
                                 self.explore.total = r.total_hits;
                                 self.explore.error = None;
@@ -405,7 +479,33 @@ impl App {
                         }
                     }
                 }
+                Event::PackReady {
+                    project_id,
+                    path,
+                    result,
+                } => {
+                    if let Some((p, _)) = &self.explore.installing {
+                        if p == &project_id {
+                            self.explore.installing = None;
+                        }
+                    }
+                    self.explore.install_frac = 0.0;
+                    self.explore.install_status.clear();
+                    self.explore.install_title.clear();
+                    match result {
+                        Ok(()) => {
+                            self.status = "Modpack downloaded. Review the install dialog.".to_string();
+                            self.open_modpack_for_path(path);
+                        }
+                        Err(e) => {
+                            self.status = format!("Modpack download failed: {e}");
+                        }
+                    }
+                }
                 Event::ModInstall { project_id, key, result } => {
+                    if self.mods_for.as_deref() == Some(key.as_str()) {
+                        self.mods_for = None;
+                    }
                     if let Some((p, _)) = &self.explore.installing {
                         if p == &project_id {
                             self.explore.installing = None;
@@ -533,6 +633,7 @@ impl App {
             query: String::new(),
             version,
             loader: LoaderKind::Vanilla,
+            version_tab: VersionTab::Release,
         });
         if self.manifest.is_none() && !self.manifest_loading {
             self.spawn_manifest_fetch();
@@ -572,9 +673,12 @@ impl App {
         if self.selected.as_deref() != Some(key) {
             self.selected = Some(key.to_string());
             self.worlds_for = None;
+            self.mods_for = None;
             self.ensure_log_loaded(key);
             if self.tab == 1 {
                 self.load_worlds();
+            } else if self.tab == 2 {
+                self.load_mods();
             }
         }
         self.push_recent(key);
@@ -586,6 +690,7 @@ impl App {
         self.selected = None;
         self.tab = 0;
         self.worlds_for = None;
+        self.mods_for = None;
     }
 
     // ---------- mod explorer (Modrinth) ----------
@@ -593,7 +698,7 @@ impl App {
     /// First instance that can load mods: the current one, the selected explore
     /// target, or any Fabric/NeoForge instance.
     pub fn mod_target_instance(&self) -> Option<&Instance> {
-        let is_mod = |i: &Instance| i.is_fabric() || i.is_neoforge();
+        let is_mod = |i: &Instance| i.is_modded();
         if let Some(k) = &self.explore.target {
             if let Some(i) = self.instances.iter().find(|i| &i.key == k && is_mod(i)) {
                 return Some(i);
@@ -622,6 +727,7 @@ impl App {
         self.selected = None;
         self.tab = 0;
         self.worlds_for = None;
+        self.mods_for = None;
         if !self.explore.loading && !self.explore.searched {
             self.explore_search();
         }
@@ -630,6 +736,23 @@ impl App {
 
     pub fn explore_search(&mut self) {
         self.explore.searched = false;
+        if self.explore.mode == ExploreKind::Modpack {
+            let query = self.explore.query.clone();
+            self.explore.seq += 1;
+            let seq = self.explore.seq;
+            self.explore.loading = true;
+            self.explore.error = None;
+            self.status = "Searching Modrinth modpacks...".to_string();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let res = (|| -> Result<modrinth::SearchResponse, String> {
+                    let client = http::client()?;
+                    modrinth::search(&client, &query, "modpack", &[], "", 30)
+                })();
+                let _ = tx.send(Event::ModSearch { seq, result: res });
+            });
+            return;
+        }
         let Some(inst) = self.mod_target_instance().cloned() else {
             self.explore.loading = false;
             self.explore.results.clear();
@@ -638,9 +761,10 @@ impl App {
             self.explore.searched = true;
             return;
         };
-        let Some(loader) = modrinth::loader_for(&inst) else {
+        let loaders = modrinth::loaders_for(&inst);
+        if loaders.is_empty() {
             return;
-        };
+        }
         let query = self.explore.query.clone();
         let mc = inst.mc_version.clone();
         self.explore.seq += 1;
@@ -652,25 +776,49 @@ impl App {
         std::thread::spawn(move || {
             let res = (|| -> Result<modrinth::SearchResponse, String> {
                 let client = http::client()?;
-                modrinth::search(&client, &query, loader, &mc, 30)
+                modrinth::search(&client, &query, "mod", &loaders, &mc, 30)
             })();
             let _ = tx.send(Event::ModSearch { seq, result: res });
         });
     }
 
     pub fn explore_open_project(&mut self, hit: modrinth::SearchHit) {
+        if self.explore.mode == ExploreKind::Modpack {
+            let project_id = hit.project_id.clone();
+            self.explore.open = Some(OpenProject {
+                hit,
+                loader: "modpack".to_string(),
+                mc: String::new(),
+                versions: Vec::new(),
+                loading: true,
+                error: None,
+            });
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let res = (|| -> Result<Vec<modrinth::ModVersion>, String> {
+                    let client = http::client()?;
+                    modrinth::fetch_versions(&client, &project_id, &[], "")
+                })();
+                let _ = tx.send(Event::ModVersions {
+                    project_id,
+                    result: res,
+                });
+            });
+            return;
+        }
         let Some(inst) = self.mod_target_instance().cloned() else {
             return;
         };
-        let Some(loader) = modrinth::loader_for(&inst) else {
+        let Some(loader) = modrinth::loader_for(&inst).map(|s| s.to_string()) else {
             return;
         };
-        let loader = loader.to_string();
+        let loaders = modrinth::version_loaders(&inst);
+        let quilt = inst.is_quilt();
         let mc = inst.mc_version.clone();
         let project_id = hit.project_id.clone();
         self.explore.open = Some(OpenProject {
             hit,
-            loader: loader.clone(),
+            loader,
             mc: mc.clone(),
             versions: Vec::new(),
             loading: true,
@@ -680,10 +828,80 @@ impl App {
         std::thread::spawn(move || {
             let res = (|| -> Result<Vec<modrinth::ModVersion>, String> {
                 let client = http::client()?;
-                modrinth::fetch_versions(&client, &project_id, &loader, &mc)
+                modrinth::versions_for(&client, &project_id, &loaders, &mc, quilt)
             })();
             let _ = tx.send(Event::ModVersions {
                 project_id,
+                result: res,
+            });
+        });
+    }
+
+    /// Download the modpack file of a version, then open the install dialog.
+    pub fn download_modpack(&mut self, project_id: &str, title: &str, version: modrinth::ModVersion) {
+        if self.explore.installing.is_some() {
+            self.status = "Wait for the current download to finish.".to_string();
+            return;
+        }
+        let file = version
+            .files
+            .iter()
+            .find(|f| f.primary)
+            .or_else(|| version.files.first())
+            .cloned();
+        let Some(file) = file.filter(|f| !f.url.is_empty()) else {
+            self.status = "This modpack version has no files.".to_string();
+            return;
+        };
+        let safe: String = file
+            .filename
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                _ => c,
+            })
+            .collect();
+        let dest = self.dirs.meta.join("modpacks").join(safe);
+        let project_id = project_id.to_string();
+        let title = title.to_string();
+        self.explore.installing = Some((project_id.clone(), version.id.clone()));
+        self.explore.install_title = title.clone();
+        self.explore.install_status = "Starting download".to_string();
+        self.explore.install_frac = 0.0;
+        self.status = format!("Downloading modpack {title}...");
+        let url = file.url.clone();
+        let sha1 = file.hashes.get("sha1").cloned();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(), String> {
+                let client = http::client()?;
+                if let Some(p) = dest.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                http::download_one_progress(
+                    &client,
+                    &http::Job {
+                        url,
+                        dest: dest.clone(),
+                        sha1,
+                    },
+                    &mut |done, tot| {
+                        let f = match tot {
+                            Some(t) if t > 0 => done as f32 / t as f32,
+                            _ => 0.0,
+                        };
+                        let _ = tx.send(Event::ModProgress {
+                            project_id: project_id.clone(),
+                            status: "Downloading modpack".to_string(),
+                            frac: f.clamp(0.0, 1.0),
+                        });
+                    },
+                )?;
+                Ok(())
+            })();
+            let _ = tx.send(Event::PackReady {
+                project_id,
+                path: dest,
                 result: res,
             });
         });
@@ -735,11 +953,14 @@ impl App {
             return;
         }
         let Some(inst) = self.mod_target_instance().cloned() else {
-            self.status = "No Fabric or NeoForge instance to install mods into.".to_string();
+            self.status = "No Fabric, Quilt or NeoForge instance to install mods into.".to_string();
             return;
         };
         let key = inst.key.clone();
         let mods_dir = modrinth::mods_dir(&inst);
+        let loaders = modrinth::version_loaders(&inst);
+        let quilt = inst.is_quilt();
+        let mc = inst.mc_version.clone();
         let project_id = d.project_id.clone();
         let title = d.title.clone();
         self.explore.installing = Some((project_id.clone(), d.version.id.clone()));
@@ -759,6 +980,9 @@ impl App {
                     &client,
                     &version,
                     &mods_dir,
+                    &loaders,
+                    &mc,
+                    quilt,
                     choice,
                     &mut |status, frac| {
                         let _ = tx.send(Event::ModProgress {
@@ -890,15 +1114,7 @@ impl App {
         loader: LoaderKind,
         loader_version: Option<String>,
     ) {
-        self.installs.insert(
-            key.clone(),
-            InstallState {
-                status: "Preparing...".to_string(),
-                frac: 0.0,
-                error: None,
-            },
-        );
-        self.tab = 0;
+        self.begin_install(&key);
         let dirs = self.dirs.clone();
         let tx = self.tx.clone();
         let key2 = key.clone();
@@ -908,66 +1124,191 @@ impl App {
         };
         let java_path = match self.instances.iter().find(|i| i.key == key) {
             Some(i) => self.effective_java_path(i),
-            None => {
-                if !self.settings.java_path.is_empty() {
-                    self.settings.java_path.clone()
-                } else {
-                    self.javas.first().map(|j| j.path.clone()).unwrap_or_default()
-                }
-            }
+            None => self.default_java_path(),
         };
         std::thread::spawn(move || {
             let res = (|| -> Result<(), String> {
                 let client = http::client()?;
                 let mut loader_version = loader_version.unwrap_or_default();
-                if loader == LoaderKind::Fabric && loader_version.is_empty() {
-                    mojang::progress(&tx, &key2, "Fetching Fabric loader list", 0.005);
-                    loader_version = fabric::fetch_loader_version(&client, &mc)?;
-                }
-                if loader == LoaderKind::NeoForge && loader_version.is_empty() {
-                    mojang::progress(&tx, &key2, "Finding NeoForge version", 0.005);
-                    loader_version = neoforge::fetch_latest(&client, &mc)?;
-                }
-                if let Some(mut inst) = Instance::load(&inst_dir) {
-                    inst.mc_version = mc.clone();
+                if loader_version.is_empty() {
                     match loader {
-                        LoaderKind::Vanilla => {
-                            inst.fabric_loader.clear();
-                            inst.neoforge_version.clear();
-                        }
+                        LoaderKind::Vanilla => {}
                         LoaderKind::Fabric => {
-                            inst.fabric_loader = loader_version.clone();
-                            inst.neoforge_version.clear();
+                            mojang::progress(&tx, &key2, "Fetching Fabric loader list", 0.005);
+                            loader_version = fabric::fetch_loader_version(&client, &mc)?;
+                        }
+                        LoaderKind::Quilt => {
+                            mojang::progress(&tx, &key2, "Fetching Quilt loader list", 0.005);
+                            loader_version = quilt::fetch_loader_version(&client, &mc)?;
                         }
                         LoaderKind::NeoForge => {
-                            inst.neoforge_version = loader_version.clone();
-                            inst.fabric_loader.clear();
+                            mojang::progress(&tx, &key2, "Finding NeoForge version", 0.005);
+                            loader_version = neoforge::fetch_latest(&client, &mc)?;
                         }
                     }
-                    inst.save()?;
                 }
-                let game_dir = inst_dir.join(".minecraft");
-                let _ = fs::create_dir_all(&game_dir);
-                match loader {
-                    LoaderKind::Vanilla => {
-                        mojang::install_vanilla(&dirs, &client, &mc, &game_dir, &tx, &key2, 0.0, 1.0)?;
-                    }
-                    LoaderKind::Fabric => {
-                        mojang::install_vanilla(&dirs, &client, &mc, &game_dir, &tx, &key2, 0.0, 0.95)?;
-                        mojang::progress(&tx, &key2, "Installing Fabric profile", 0.97);
-                        fabric::install_profile(&dirs, &client, &mc, &loader_version, &tx, &key2)?;
-                        mojang::progress(&tx, &key2, "Download complete", 1.0);
-                    }
-                    LoaderKind::NeoForge => {
-                        mojang::install_vanilla(&dirs, &client, &mc, &game_dir, &tx, &key2, 0.0, 0.68)?;
-                        neoforge::install(&dirs, &java_path, &loader_version, &tx, &key2, 0.7)?;
-                        mojang::progress(&tx, &key2, "Download complete", 1.0);
-                    }
-                }
-                Ok(())
+                install_version_files(
+                    &dirs,
+                    &client,
+                    &inst_dir,
+                    &mc,
+                    loader,
+                    &loader_version,
+                    &java_path,
+                    &tx,
+                    &key2,
+                    0.0,
+                    1.0,
+                )
             })();
             let _ = tx.send(Event::InstallDone { key: key2, result: res });
         });
+    }
+
+    fn begin_install(&mut self, key: &str) {
+        self.installs.insert(
+            key.to_string(),
+            InstallState {
+                status: "Preparing...".to_string(),
+                frac: 0.0,
+                error: None,
+            },
+        );
+        self.tab = 0;
+    }
+
+    fn default_java_path(&self) -> String {
+        if !self.settings.java_path.is_empty() {
+            self.settings.java_path.clone()
+        } else {
+            self.javas.first().map(|j| j.path.clone()).unwrap_or_default()
+        }
+    }
+
+    // ---------- Modrinth modpacks (.mrpack) ----------
+
+    /// Let the user pick a `.mrpack` file and show the install dialog.
+    pub fn open_modpack_picker(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Modrinth modpack", &["mrpack"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.open_modpack_for_path(path);
+        }
+    }
+
+    /// Read a `.mrpack` file and show the install dialog.
+    pub fn open_modpack_for_path(&mut self, path: PathBuf) {
+        match modpack::read_index(&path) {
+            Ok(index) => {
+                let deps = &index.dependencies;
+                let (loader, loader_version) = if let Some(v) = deps.get("quilt-loader") {
+                    (LoaderKind::Quilt, v.clone())
+                } else if let Some(v) = deps.get("fabric-loader") {
+                    (LoaderKind::Fabric, v.clone())
+                } else if let Some(v) = deps.get("neoforge") {
+                    (LoaderKind::NeoForge, v.clone())
+                } else if deps.contains_key("forge") {
+                    self.status =
+                        "Forge modpacks are not supported yet. Use Fabric, Quilt or NeoForge packs."
+                            .to_string();
+                    return;
+                } else {
+                    (LoaderKind::Vanilla, String::new())
+                };
+                let mc_version = deps.get("minecraft").cloned().unwrap_or_default();
+                let name = if index.name.trim().is_empty() {
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Modpack".to_string())
+                } else {
+                    index.name.trim().to_string()
+                };
+                self.dialog = Dialog::Modpack(ModpackDialog {
+                    path,
+                    name,
+                    mc_version,
+                    loader,
+                    loader_version,
+                    files: index.files.len(),
+                });
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
+    /// Create the instance for a modpack and start the install task.
+    pub fn start_modpack_install(&mut self, d: &ModpackDialog) {
+        let name = d.name.trim();
+        if name.is_empty() {
+            self.status = "Enter an instance name.".to_string();
+            return;
+        }
+        if d.mc_version.is_empty() {
+            self.status = "The modpack has no Minecraft version.".to_string();
+            return;
+        }
+        match instances::create_instance(&self.dirs.instances, name, "", "default") {
+            Ok(inst) => {
+                let key = inst.key.clone();
+                let inst_dir = inst.dir.clone();
+                let java_path = self.effective_java_path(&inst);
+                self.instances.push(inst);
+                instances::sort_instances(&mut self.instances);
+                self.explore_open = false;
+                self.selected = Some(key.clone());
+                self.push_recent(&key);
+                self.ensure_log_loaded(&key);
+                self.worlds_for = None;
+                self.mods_for = None;
+                self.dialog = Dialog::None;
+                self.begin_install(&key);
+                self.status = format!("Installing modpack {name}...");
+                let dirs = self.dirs.clone();
+                let tx = self.tx.clone();
+                let key2 = key.clone();
+                let archive = d.path.clone();
+                let mc = d.mc_version.clone();
+                let loader = d.loader;
+                let loader_version = d.loader_version.clone();
+                std::thread::spawn(move || {
+                    let res = (|| -> Result<(), String> {
+                        let client = http::client()?;
+                        mojang::progress(&tx, &key2, "Installing modpack loader", 0.01);
+                        install_version_files(
+                            &dirs,
+                            &client,
+                            &inst_dir,
+                            &mc,
+                            loader,
+                            &loader_version,
+                            &java_path,
+                            &tx,
+                            &key2,
+                            0.0,
+                            0.55,
+                        )?;
+                        let index = modpack::read_index(&archive)?;
+                        let game_dir = inst_dir.join(".minecraft");
+                        modpack::install_files(
+                            &client, &index, &game_dir, &tx, &key2, 0.55, 0.37,
+                        )?;
+                        mojang::progress(&tx, &key2, "Extracting modpack overrides", 0.93);
+                        modpack::extract_overrides(
+                            &archive, &game_dir, &tx, &key2, 0.93, 0.06,
+                        )?;
+                        mojang::progress(&tx, &key2, "Modpack installed", 1.0);
+                        Ok(())
+                    })();
+                    let _ = tx.send(Event::InstallDone { key: key2, result: res });
+                });
+            }
+            Err(e) => {
+                self.status = format!("Cannot create instance: {e}");
+            }
+        }
     }
 
     pub fn can_launch(&self, inst: &Instance) -> bool {
@@ -1044,6 +1385,7 @@ impl App {
         match pid_res {
             Ok(pid) => {
                 self.running.insert(key.clone(), pid);
+                self.launched_at.insert(key.clone(), SystemTime::now());
                 self.status = format!("{} is running (PID {pid})", inst.name);
                 self.tab = 0;
                 self.logs.insert(key.clone(), VecDeque::new());
@@ -1140,8 +1482,12 @@ impl App {
         self.instances.retain(|i| i.key != key);
         self.logs.remove(key);
         self.log_files.remove(key);
+        self.launched_at.remove(key);
         self.installs.remove(key);
         self.recent.retain(|k| k != key);
+        if self.mods_for.as_deref() == Some(key) {
+            self.mods_for = None;
+        }
         if self.selected.as_deref() == Some(key) {
             self.selected = None;
             self.worlds_for = None;
@@ -1191,6 +1537,9 @@ impl App {
                 if let Some(p) = self.running.remove(&old.key) {
                     self.running.insert(new_key.clone(), p);
                 }
+                if let Some(t) = self.launched_at.remove(&old.key) {
+                    self.launched_at.insert(new_key.clone(), t);
+                }
                 if let Some(s) = self.installs.remove(&old.key) {
                     self.installs.insert(new_key.clone(), s);
                 }
@@ -1199,6 +1548,9 @@ impl App {
                 }
                 if self.worlds_for.as_deref() == Some(old.key.as_str()) {
                     self.worlds_for = None;
+                }
+                if self.mods_for.as_deref() == Some(old.key.as_str()) {
+                    self.mods_for = None;
                 }
                 for r in self.recent.iter_mut() {
                     if r == &old.key {
@@ -1211,6 +1563,42 @@ impl App {
         self.instances[idx] = new;
         instances::sort_instances(&mut self.instances);
         Ok(final_key)
+    }
+
+    /// Delete one mod file from an instance.
+    pub fn remove_mod(&mut self, key: &str, filename: &str) {
+        let Some(inst) = self.instances.iter().find(|i| i.key == key).cloned() else {
+            return;
+        };
+        match modrinth::remove_mod(&modrinth::mods_dir(&inst), filename) {
+            Ok(()) => {
+                self.mods_for = None;
+                if self.selected.as_deref() == Some(key) {
+                    self.load_mods();
+                }
+                self.status = format!("Removed {filename}.");
+            }
+            Err(e) => {
+                self.status = format!("Could not remove mod: {e}");
+            }
+        }
+    }
+
+    pub fn load_mods(&mut self) {
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        if self.mods_for.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let list = self
+            .instances
+            .iter()
+            .find(|i| i.key == key)
+            .map(|i| modrinth::list_installed(&modrinth::mods_dir(i)))
+            .unwrap_or_default();
+        self.mods = list;
+        self.mods_for = Some(key);
     }
 
     pub fn load_worlds(&mut self) {
@@ -1261,6 +1649,120 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
+}
+
+/// Download the Minecraft version and the chosen mod loader into an instance.
+/// `base` and `span` map the progress into a part of a larger task.
+fn install_version_files(
+    dirs: &Dirs,
+    client: &reqwest::blocking::Client,
+    inst_dir: &Path,
+    mc: &str,
+    loader: LoaderKind,
+    loader_version: &str,
+    java_path: &str,
+    tx: &Sender<Event>,
+    key: &str,
+    base: f32,
+    span: f32,
+) -> Result<(), String> {
+    let mut inst = Instance::load(inst_dir)
+        .ok_or_else(|| "The instance settings could not be read.".to_string())?;
+    inst.mc_version = mc.to_string();
+    match loader {
+        LoaderKind::Vanilla => {
+            inst.fabric_loader.clear();
+            inst.quilt_loader.clear();
+            inst.neoforge_version.clear();
+        }
+        LoaderKind::Fabric => {
+            inst.fabric_loader = loader_version.to_string();
+            inst.quilt_loader.clear();
+            inst.neoforge_version.clear();
+        }
+        LoaderKind::Quilt => {
+            inst.quilt_loader = loader_version.to_string();
+            inst.fabric_loader.clear();
+            inst.neoforge_version.clear();
+        }
+        LoaderKind::NeoForge => {
+            inst.neoforge_version = loader_version.to_string();
+            inst.fabric_loader.clear();
+            inst.quilt_loader.clear();
+        }
+    }
+    inst.save()?;
+    let game_dir = inst_dir.join(".minecraft");
+    let _ = fs::create_dir_all(&game_dir);
+    match loader {
+        LoaderKind::Vanilla => {
+            mojang::install_vanilla(dirs, client, mc, &game_dir, tx, key, base, span)?;
+        }
+        LoaderKind::Fabric => {
+            mojang::install_vanilla(dirs, client, mc, &game_dir, tx, key, base, span * 0.95)?;
+            mojang::progress(tx, key, "Installing Fabric profile", base + span * 0.97);
+            fabric::install_profile(dirs, client, mc, loader_version, tx, key)?;
+            mojang::progress(tx, key, "Download complete", base + span);
+        }
+        LoaderKind::Quilt => {
+            mojang::install_vanilla(dirs, client, mc, &game_dir, tx, key, base, span * 0.95)?;
+            mojang::progress(tx, key, "Installing Quilt profile", base + span * 0.97);
+            quilt::install_profile(dirs, client, mc, loader_version, tx, key)?;
+            mojang::progress(tx, key, "Download complete", base + span);
+        }
+        LoaderKind::NeoForge => {
+            mojang::install_vanilla(dirs, client, mc, &game_dir, tx, key, base, span * 0.68)?;
+            neoforge::install(
+                dirs,
+                java_path,
+                loader_version,
+                tx,
+                key,
+                base + span * 0.7,
+                span * 0.3,
+            )?;
+            mojang::progress(tx, key, "Download complete", base + span);
+        }
+    }
+    Ok(())
+}
+
+/// Find a crash report or JVM error log that was written after `since`.
+/// Looks in `.minecraft/crash-reports` and in the game folder.
+fn newest_crash_log(inst: &Instance, since: SystemTime) -> Option<PathBuf> {
+    let game_dir = inst.minecraft_dir();
+    let dirs = [
+        (game_dir.join("crash-reports"), false),
+        (game_dir, true),
+    ];
+    let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for (dir, jvm_only) in &dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let ok = if *jvm_only {
+                name.starts_with("hs_err_pid") && name.ends_with(".log")
+            } else {
+                name.ends_with(".txt")
+            };
+            if !ok {
+                continue;
+            }
+            if let Ok(modified) = e.metadata().and_then(|m| m.modified()) {
+                if modified + Duration::from_secs(2) >= since {
+                    found.push((modified, p));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().next().map(|(_, p)| p)
 }
 
 pub fn open_path(path: &Path) {
