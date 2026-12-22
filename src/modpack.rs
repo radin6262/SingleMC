@@ -136,6 +136,20 @@ pub fn extract_overrides(
     base: f32,
     span: f32,
 ) -> Result<(), String> {
+    let prefixes = vec!["overrides/".to_string(), "client-overrides/".to_string()];
+    extract_overrides_from(archive, game_dir, &prefixes, tx, key, base, span)
+}
+
+/// Copy folders with the given prefixes from the pack zip into the game folder.
+pub fn extract_overrides_from(
+    archive: &Path,
+    game_dir: &Path,
+    prefixes: &[String],
+    tx: &Sender<Event>,
+    key: &str,
+    base: f32,
+    span: f32,
+) -> Result<(), String> {
     let file = fs::File::open(archive).map_err(|e| format!("Cannot open modpack: {e}"))?;
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| format!("This file is not a valid modpack: {e}"))?;
@@ -154,11 +168,14 @@ pub fn extract_overrides(
             continue;
         }
         let name = entry.name().replace('\\', "/");
-        let rel = if let Some(r) = name.strip_prefix("overrides/") {
-            r
-        } else if let Some(r) = name.strip_prefix("client-overrides/") {
-            r
-        } else {
+        let mut rel: Option<&str> = None;
+        for p in prefixes {
+            if let Some(r) = name.strip_prefix(p.as_str()) {
+                rel = Some(r);
+                break;
+            }
+        }
+        let Some(rel) = rel else {
             continue;
         };
         let Some(safe) = safe_rel_path(rel) else {

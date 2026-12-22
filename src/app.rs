@@ -9,6 +9,7 @@ use eframe::egui;
 use egui::Color32;
 
 use crate::accounts::Accounts;
+use crate::curseforge;
 use crate::fabric;
 use crate::http;
 use crate::instances::{self, Instance, LoaderKind};
@@ -42,6 +43,49 @@ pub enum Event {
 pub enum ExploreKind {
     Mod,
     Modpack,
+    ResourcePack,
+    ShaderPack,
+}
+
+impl ExploreKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExploreKind::Mod => "Mods",
+            ExploreKind::Modpack => "ModPacks",
+            ExploreKind::ResourcePack => "Resource Packs",
+            ExploreKind::ShaderPack => "Shader Packs",
+        }
+    }
+
+    pub fn plural(self) -> &'static str {
+        match self {
+            ExploreKind::Mod => "mods",
+            ExploreKind::Modpack => "modpacks",
+            ExploreKind::ResourcePack => "resource packs",
+            ExploreKind::ShaderPack => "shader packs",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExploreSource {
+    Modrinth,
+    CurseForge,
+}
+
+impl ExploreSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExploreSource::Modrinth => "Modrinth",
+            ExploreSource::CurseForge => "CurseForge",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackKind {
+    Modrinth,
+    CurseForge,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +101,7 @@ pub struct OpenProject {
 #[derive(Clone, Debug)]
 pub struct ExploreState {
     pub mode: ExploreKind,
+    pub source: ExploreSource,
     pub query: String,
     pub target: Option<String>,
     pub seq: u64,
@@ -77,6 +122,7 @@ impl Default for ExploreState {
     fn default() -> Self {
         ExploreState {
             mode: ExploreKind::Mod,
+            source: ExploreSource::Modrinth,
             query: String::new(),
             target: None,
             seq: 0,
@@ -134,12 +180,15 @@ pub struct CreateDialog {
 
 #[derive(Clone, Debug)]
 pub struct ModpackDialog {
+    pub kind: PackKind,
     pub path: PathBuf,
     pub name: String,
     pub mc_version: String,
     pub loader: LoaderKind,
     pub loader_version: String,
     pub files: usize,
+    /// Overrides folder name inside a CurseForge modpack zip.
+    pub overrides: String,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +205,8 @@ pub struct InstanceSettingsDialog {
 
 #[derive(Clone, Debug)]
 pub struct ModFileDialog {
+    pub kind: ExploreKind,
+    pub source: ExploreSource,
     pub project_id: String,
     pub title: String,
     pub version: modrinth::ModVersion,
@@ -411,7 +462,11 @@ impl App {
                         self.explore.searched = true;
                         match result {
                             Ok(r) => {
-                                self.status = format!("Found {} results on Modrinth.", r.total_hits);
+                                self.status = format!(
+                                    "Found {} results on {}.",
+                                    r.total_hits,
+                                    self.explore.source.label()
+                                );
                                 self.explore.results = r.hits;
                                 self.explore.total = r.total_hits;
                                 self.explore.error = None;
@@ -420,7 +475,10 @@ impl App {
                                 self.explore.results.clear();
                                 self.explore.total = 0;
                                 self.explore.error = Some(e.clone());
-                                self.status = format!("Modrinth search failed: {e}");
+                                self.status = format!(
+                                    "{} search failed: {e}",
+                                    self.explore.source.label()
+                                );
                             }
                         }
                     }
@@ -517,16 +575,25 @@ impl App {
                     match result {
                         Ok((title, files)) => {
                             let list = files.join(", ");
-                            self.status = format!("Installed {title} to the mods folder.");
+                            let folder = match self.explore.mode {
+                                ExploreKind::ResourcePack => "resourcepacks folder",
+                                ExploreKind::ShaderPack => "shaderpacks folder",
+                                _ => "mods folder",
+                            };
+                            self.status = format!("Installed {title} to the {folder}.");
                             self.push_log(
                                 &key,
-                                format!("[Mods] Installed {title}: {list}"),
+                                format!("[Explore] Installed {title}: {list}"),
                                 Some(ui::GREEN),
                             );
                         }
                         Err(e) => {
-                            self.status = format!("Mod install failed: {e}");
-                            self.push_log(&key, format!("[Mods] Install failed: {e}"), Some(ui::RED));
+                            self.status = format!("Install failed: {e}");
+                            self.push_log(
+                                &key,
+                                format!("[Explore] Install failed: {e}"),
+                                Some(ui::RED),
+                            );
                         }
                     }
                 }
@@ -695,34 +762,31 @@ impl App {
 
     // ---------- mod explorer (Modrinth) ----------
 
-    /// First instance that can load mods: the current one, the selected explore
-    /// target, or any Fabric/NeoForge instance.
-    pub fn mod_target_instance(&self) -> Option<&Instance> {
-        let is_mod = |i: &Instance| i.is_modded();
+    /// Instance for the current Explore tab: the chosen target, the selected
+    /// instance, or the first usable instance. Mods need a modded instance.
+    pub fn explore_target_instance(&self) -> Option<&Instance> {
+        let needs_mods = self.explore.mode == ExploreKind::Mod;
+        let ok = |i: &Instance| {
+            if needs_mods {
+                i.is_modded()
+            } else {
+                !i.mc_version.is_empty()
+            }
+        };
         if let Some(k) = &self.explore.target {
-            if let Some(i) = self.instances.iter().find(|i| &i.key == k && is_mod(i)) {
+            if let Some(i) = self.instances.iter().find(|i| &i.key == k && ok(i)) {
                 return Some(i);
             }
         }
         if let Some(k) = &self.selected {
-            if let Some(i) = self.instances.iter().find(|i| &i.key == k && is_mod(i)) {
+            if let Some(i) = self.instances.iter().find(|i| &i.key == k && ok(i)) {
                 return Some(i);
             }
         }
-        self.instances.iter().find(|i| is_mod(i))
+        self.instances.iter().find(|i| ok(i))
     }
 
     pub fn go_explore(&mut self) {
-        if self.explore.target.is_none() {
-            self.explore.target = self.mod_target_instance().map(|i| i.key.clone());
-        } else if self
-            .instances
-            .iter()
-            .find(|i| Some(&i.key) == self.explore.target.as_ref())
-            .is_none()
-        {
-            self.explore.target = self.mod_target_instance().map(|i| i.key.clone());
-        }
         self.explore_open = true;
         self.selected = None;
         self.tab = 0;
@@ -736,89 +800,108 @@ impl App {
 
     pub fn explore_search(&mut self) {
         self.explore.searched = false;
-        if self.explore.mode == ExploreKind::Modpack {
-            let query = self.explore.query.clone();
-            self.explore.seq += 1;
-            let seq = self.explore.seq;
-            self.explore.loading = true;
-            self.explore.error = None;
-            self.status = "Searching Modrinth modpacks...".to_string();
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let res = (|| -> Result<modrinth::SearchResponse, String> {
-                    let client = http::client()?;
-                    modrinth::search(&client, &query, "modpack", &[], "", 30)
-                })();
-                let _ = tx.send(Event::ModSearch { seq, result: res });
-            });
-            return;
-        }
-        let Some(inst) = self.mod_target_instance().cloned() else {
+        let kind = self.explore.mode;
+        let source = self.explore.source;
+        let query = self.explore.query.clone();
+        let needs_target = kind != ExploreKind::Modpack;
+        let inst = if needs_target {
+            self.explore_target_instance().cloned()
+        } else {
+            None
+        };
+        let target_bad = needs_target
+            && match &inst {
+                None => true,
+                Some(i) => kind == ExploreKind::Mod && !i.is_modded(),
+            };
+        if target_bad {
             self.explore.loading = false;
             self.explore.results.clear();
             self.explore.total = 0;
             self.explore.error = None;
             self.explore.searched = true;
             return;
-        };
-        let loaders = modrinth::loaders_for(&inst);
-        if loaders.is_empty() {
-            return;
         }
-        let query = self.explore.query.clone();
-        let mc = inst.mc_version.clone();
         self.explore.seq += 1;
         let seq = self.explore.seq;
         self.explore.loading = true;
         self.explore.error = None;
-        self.status = "Searching Modrinth...".to_string();
+        self.status = format!("Searching {}...", source.label());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = (|| -> Result<modrinth::SearchResponse, String> {
                 let client = http::client()?;
-                modrinth::search(&client, &query, "mod", &loaders, &mc, 30)
+                let mc = match kind {
+                    ExploreKind::Modpack => "",
+                    _ => inst.as_ref().map(|i| i.mc_version.as_str()).unwrap_or(""),
+                };
+                match source {
+                    ExploreSource::Modrinth => {
+                        let kind_str = match kind {
+                            ExploreKind::Mod => "mod",
+                            ExploreKind::Modpack => "modpack",
+                            ExploreKind::ResourcePack => "resourcepack",
+                            ExploreKind::ShaderPack => "shader",
+                        };
+                        let loaders: Vec<&str> = if kind == ExploreKind::Mod {
+                            inst.as_ref().map(modrinth::loaders_for).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        modrinth::search(&client, &query, kind_str, &loaders, mc, 30)
+                    }
+                    ExploreSource::CurseForge => {
+                        let class_id = match kind {
+                            ExploreKind::Mod => curseforge::CLASS_MOD,
+                            ExploreKind::Modpack => curseforge::CLASS_MODPACK,
+                            ExploreKind::ResourcePack => curseforge::CLASS_RESOURCEPACK,
+                            ExploreKind::ShaderPack => curseforge::CLASS_SHADER,
+                        };
+                        let loader = if kind == ExploreKind::Mod {
+                            inst.as_ref().and_then(curseforge::loader_type)
+                        } else {
+                            None
+                        };
+                        curseforge::search(&client, &query, class_id, mc, loader, 30)
+                    }
+                }
             })();
             let _ = tx.send(Event::ModSearch { seq, result: res });
         });
     }
 
     pub fn explore_open_project(&mut self, hit: modrinth::SearchHit) {
-        if self.explore.mode == ExploreKind::Modpack {
-            let project_id = hit.project_id.clone();
-            self.explore.open = Some(OpenProject {
-                hit,
-                loader: "modpack".to_string(),
-                mc: String::new(),
-                versions: Vec::new(),
-                loading: true,
-                error: None,
-            });
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let res = (|| -> Result<Vec<modrinth::ModVersion>, String> {
-                    let client = http::client()?;
-                    modrinth::fetch_versions(&client, &project_id, &[], "")
-                })();
-                let _ = tx.send(Event::ModVersions {
-                    project_id,
-                    result: res,
-                });
-            });
-            return;
-        }
-        let Some(inst) = self.mod_target_instance().cloned() else {
-            return;
-        };
-        let Some(loader) = modrinth::loader_for(&inst).map(|s| s.to_string()) else {
-            return;
-        };
-        let loaders = modrinth::version_loaders(&inst);
-        let quilt = inst.is_quilt();
-        let mc = inst.mc_version.clone();
+        let kind = self.explore.mode;
+        let source = self.explore.source;
         let project_id = hit.project_id.clone();
+        let inst = if kind == ExploreKind::Modpack {
+            None
+        } else {
+            match self.explore_target_instance().cloned() {
+                Some(i) => Some(i),
+                None => return,
+            }
+        };
+        let mc = inst
+            .as_ref()
+            .map(|i| i.mc_version.clone())
+            .unwrap_or_default();
+        let open_loader = match kind {
+            ExploreKind::Modpack => "modpack".to_string(),
+            ExploreKind::ResourcePack => "resourcepack".to_string(),
+            ExploreKind::ShaderPack => "shader".to_string(),
+            ExploreKind::Mod => match inst.as_ref().and_then(modrinth::loader_for) {
+                Some(l) => l.to_string(),
+                None => return,
+            },
+        };
+        let cf_loader = inst
+            .as_ref()
+            .and_then(curseforge::loader_label)
+            .unwrap_or("");
         self.explore.open = Some(OpenProject {
             hit,
-            loader,
+            loader: open_loader,
             mc: mc.clone(),
             versions: Vec::new(),
             loading: true,
@@ -828,7 +911,33 @@ impl App {
         std::thread::spawn(move || {
             let res = (|| -> Result<Vec<modrinth::ModVersion>, String> {
                 let client = http::client()?;
-                modrinth::versions_for(&client, &project_id, &loaders, &mc, quilt)
+                match source {
+                    ExploreSource::Modrinth => match kind {
+                        ExploreKind::Mod => {
+                            let i = inst.as_ref().ok_or("No target instance.")?;
+                            let loaders = modrinth::version_loaders(i);
+                            modrinth::versions_for(&client, &project_id, &loaders, &mc, i.is_quilt())
+                        }
+                        ExploreKind::Modpack => modrinth::fetch_versions(&client, &project_id, &[], ""),
+                        _ => modrinth::fetch_versions(&client, &project_id, &[], &mc),
+                    },
+                    ExploreSource::CurseForge => {
+                        let loader = if cf_loader.is_empty() {
+                            None
+                        } else {
+                            Some(cf_loader)
+                        };
+                        match kind {
+                            ExploreKind::Modpack => {
+                                curseforge::fetch_versions(&client, &project_id, "", None)
+                            }
+                            ExploreKind::Mod => {
+                                curseforge::fetch_versions(&client, &project_id, &mc, loader)
+                            }
+                            _ => curseforge::fetch_versions(&client, &project_id, &mc, None),
+                        }
+                    }
+                }
             })();
             let _ = tx.send(Event::ModVersions {
                 project_id,
@@ -843,16 +952,21 @@ impl App {
             self.status = "Wait for the current download to finish.".to_string();
             return;
         }
+        let source = self.explore.source;
         let file = version
             .files
             .iter()
             .find(|f| f.primary)
             .or_else(|| version.files.first())
             .cloned();
-        let Some(file) = file.filter(|f| !f.url.is_empty()) else {
+        let Some(file) = file else {
             self.status = "This modpack version has no files.".to_string();
             return;
         };
+        if source == ExploreSource::Modrinth && file.url.is_empty() {
+            self.status = "This modpack version has no files.".to_string();
+            return;
+        }
         let safe: String = file
             .filename
             .chars()
@@ -870,6 +984,7 @@ impl App {
         self.explore.install_frac = 0.0;
         self.status = format!("Downloading modpack {title}...");
         let url = file.url.clone();
+        let file_id = version.id.clone();
         let sha1 = file.hashes.get("sha1").cloned();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -878,6 +993,11 @@ impl App {
                 if let Some(p) = dest.parent() {
                     let _ = fs::create_dir_all(p);
                 }
+                let url = if url.is_empty() {
+                    curseforge::resolve_download_url(&client, &project_id, &file_id)?
+                } else {
+                    url
+                };
                 http::download_one_progress(
                     &client,
                     &http::Job {
@@ -931,12 +1051,19 @@ impl App {
             return;
         }
         let file_idx = version.files.iter().position(|f| f.primary).unwrap_or(0);
+        let ext = match self.explore.mode {
+            ExploreKind::ResourcePack | ExploreKind::ShaderPack => "zip",
+            _ => "jar",
+        };
         let filename = version
             .files
             .get(file_idx)
             .map(|f| f.filename.clone())
-            .unwrap_or_else(|| format!("{}.jar", version.version_number));
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("{}.{}", version.version_number, ext));
         self.dialog = Dialog::ModFile(ModFileDialog {
+            kind: self.explore.mode,
+            source: self.explore.source,
             project_id: project_id.to_string(),
             title: title.to_string(),
             version,
@@ -946,21 +1073,29 @@ impl App {
         });
     }
 
-    /// Start the selected mod download. The file name comes from the dialog.
+    /// Start the selected file download. The file name comes from the dialog.
     pub fn install_mod_file(&mut self, d: &ModFileDialog) {
         if self.explore.installing.is_some() {
             self.status = "Wait for the current mod download to finish.".to_string();
             return;
         }
-        let Some(inst) = self.mod_target_instance().cloned() else {
-            self.status = "No Fabric, Quilt or NeoForge instance to install mods into.".to_string();
+        let Some(inst) = self.explore_target_instance().cloned() else {
+            self.status = "No instance to install into. Create one first.".to_string();
             return;
         };
         let key = inst.key.clone();
         let mods_dir = modrinth::mods_dir(&inst);
         let loaders = modrinth::version_loaders(&inst);
         let quilt = inst.is_quilt();
+        let cf_loader = curseforge::loader_label(&inst);
         let mc = inst.mc_version.clone();
+        let dest_dir = match d.kind {
+            ExploreKind::ResourcePack => inst.minecraft_dir().join("resourcepacks"),
+            ExploreKind::ShaderPack => inst.minecraft_dir().join("shaderpacks"),
+            _ => mods_dir.clone(),
+        };
+        let kind = d.kind;
+        let source = d.source;
         let project_id = d.project_id.clone();
         let title = d.title.clone();
         self.explore.installing = Some((project_id.clone(), d.version.id.clone()));
@@ -975,24 +1110,48 @@ impl App {
         std::thread::spawn(move || {
             let res = (|| -> Result<(String, Vec<String>), String> {
                 let client = http::client()?;
-                let mut files = Vec::new();
-                let result = modrinth::install_version_progress(
-                    &client,
-                    &version,
-                    &mods_dir,
-                    &loaders,
-                    &mc,
-                    quilt,
-                    choice,
-                    &mut |status, frac| {
-                        let _ = tx.send(Event::ModProgress {
-                            project_id: project_id.clone(),
-                            status: status.to_string(),
-                            frac,
-                        });
-                    },
-                );
-                files.extend(result?);
+                let mut progress = |status: &str, frac: f32| {
+                    let _ = tx.send(Event::ModProgress {
+                        project_id: project_id.clone(),
+                        status: status.to_string(),
+                        frac,
+                    });
+                };
+                let files = match (kind, source) {
+                    (ExploreKind::Mod, ExploreSource::Modrinth) => modrinth::install_version_progress(
+                        &client,
+                        &version,
+                        &mods_dir,
+                        &loaders,
+                        &mc,
+                        quilt,
+                        choice,
+                        &mut progress,
+                    )?,
+                    (ExploreKind::Mod, ExploreSource::CurseForge) => curseforge::install_mod_progress(
+                        &client,
+                        &version,
+                        choice,
+                        &mods_dir,
+                        &mc,
+                        cf_loader,
+                        &mut progress,
+                    )?,
+                    (_, ExploreSource::Modrinth) => modrinth::install_file_only_progress(
+                        &client,
+                        &version,
+                        &dest_dir,
+                        choice,
+                        &mut progress,
+                    )?,
+                    (_, ExploreSource::CurseForge) => curseforge::download_version_file_progress(
+                        &client,
+                        &version,
+                        choice,
+                        &dest_dir,
+                        &mut progress,
+                    )?,
+                };
                 Ok((title, files))
             })();
             let _ = tx.send(Event::ModInstall {
@@ -1197,46 +1356,61 @@ impl App {
         }
     }
 
-    /// Read a `.mrpack` file and show the install dialog.
+    /// Read a Modrinth `.mrpack` or CurseForge modpack zip and show the install dialog.
     pub fn open_modpack_for_path(&mut self, path: PathBuf) {
-        match modpack::read_index(&path) {
-            Ok(index) => {
-                let deps = &index.dependencies;
-                let (loader, loader_version) = if let Some(v) = deps.get("quilt-loader") {
-                    (LoaderKind::Quilt, v.clone())
-                } else if let Some(v) = deps.get("fabric-loader") {
-                    (LoaderKind::Fabric, v.clone())
-                } else if let Some(v) = deps.get("neoforge") {
-                    (LoaderKind::NeoForge, v.clone())
-                } else if deps.contains_key("forge") {
-                    self.status =
-                        "Forge modpacks are not supported yet. Use Fabric, Quilt or NeoForge packs."
-                            .to_string();
+        let info = if let Ok(index) = modpack::read_index(&path) {
+            let deps = &index.dependencies;
+            let (loader, loader_version) = if let Some(v) = deps.get("quilt-loader") {
+                (LoaderKind::Quilt, v.clone())
+            } else if let Some(v) = deps.get("fabric-loader") {
+                (LoaderKind::Fabric, v.clone())
+            } else if let Some(v) = deps.get("neoforge") {
+                (LoaderKind::NeoForge, v.clone())
+            } else if deps.contains_key("forge") {
+                self.status =
+                    "Forge modpacks are not supported yet. Use Fabric, Quilt or NeoForge packs."
+                        .to_string();
+                return;
+            } else {
+                (LoaderKind::Vanilla, String::new())
+            };
+            let mc_version = deps.get("minecraft").cloned().unwrap_or_default();
+            let name = if index.name.trim().is_empty() {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Modpack".to_string())
+            } else {
+                index.name.trim().to_string()
+            };
+            ModpackDialog {
+                kind: PackKind::Modrinth,
+                path: path.clone(),
+                name,
+                mc_version,
+                loader,
+                loader_version,
+                files: index.files.len(),
+                overrides: "overrides".to_string(),
+            }
+        } else {
+            match curseforge::read_pack_manifest(&path) {
+                Ok(info) => ModpackDialog {
+                    kind: PackKind::CurseForge,
+                    path: path.clone(),
+                    name: info.name,
+                    mc_version: info.mc_version,
+                    loader: info.loader,
+                    loader_version: info.loader_version,
+                    files: info.files,
+                    overrides: info.overrides,
+                },
+                Err(e) => {
+                    self.status = e;
                     return;
-                } else {
-                    (LoaderKind::Vanilla, String::new())
-                };
-                let mc_version = deps.get("minecraft").cloned().unwrap_or_default();
-                let name = if index.name.trim().is_empty() {
-                    path.file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Modpack".to_string())
-                } else {
-                    index.name.trim().to_string()
-                };
-                self.dialog = Dialog::Modpack(ModpackDialog {
-                    path,
-                    name,
-                    mc_version,
-                    loader,
-                    loader_version,
-                    files: index.files.len(),
-                });
+                }
             }
-            Err(e) => {
-                self.status = e;
-            }
-        }
+        };
+        self.dialog = Dialog::Modpack(info);
     }
 
     /// Create the instance for a modpack and start the install task.
@@ -1270,6 +1444,8 @@ impl App {
                 let tx = self.tx.clone();
                 let key2 = key.clone();
                 let archive = d.path.clone();
+                let pack_kind = d.kind;
+                let overrides = d.overrides.clone();
                 let mc = d.mc_version.clone();
                 let loader = d.loader;
                 let loader_version = d.loader_version.clone();
@@ -1290,15 +1466,37 @@ impl App {
                             0.0,
                             0.55,
                         )?;
-                        let index = modpack::read_index(&archive)?;
                         let game_dir = inst_dir.join(".minecraft");
-                        modpack::install_files(
-                            &client, &index, &game_dir, &tx, &key2, 0.55, 0.37,
-                        )?;
-                        mojang::progress(&tx, &key2, "Extracting modpack overrides", 0.93);
-                        modpack::extract_overrides(
-                            &archive, &game_dir, &tx, &key2, 0.93, 0.06,
-                        )?;
+                        if pack_kind == PackKind::CurseForge {
+                            mojang::progress(&tx, &key2, "Reading modpack manifest", 0.55);
+                            let index = curseforge::pack_index(&client, &archive)?;
+                            modpack::install_files(
+                                &client, &index, &game_dir, &tx, &key2, 0.55, 0.37,
+                            )?;
+                            mojang::progress(&tx, &key2, "Extracting modpack overrides", 0.93);
+                            let mut prefix = overrides.trim().to_string();
+                            if !prefix.ends_with('/') {
+                                prefix.push('/');
+                            }
+                            modpack::extract_overrides_from(
+                                &archive,
+                                &game_dir,
+                                &[prefix],
+                                &tx,
+                                &key2,
+                                0.93,
+                                0.06,
+                            )?;
+                        } else {
+                            let index = modpack::read_index(&archive)?;
+                            modpack::install_files(
+                                &client, &index, &game_dir, &tx, &key2, 0.55, 0.37,
+                            )?;
+                            mojang::progress(&tx, &key2, "Extracting modpack overrides", 0.93);
+                            modpack::extract_overrides(
+                                &archive, &game_dir, &tx, &key2, 0.93, 0.06,
+                            )?;
+                        }
                         mojang::progress(&tx, &key2, "Modpack installed", 1.0);
                         Ok(())
                     })();

@@ -5,8 +5,8 @@ use eframe::egui::{
 
 use crate::accounts;
 use crate::app::{
-    Action, App, CreateDialog, Dialog, Event, ExploreKind, InstanceSettingsDialog, ModpackDialog,
-    VersionTab, ViewMode,
+    Action, App, CreateDialog, Dialog, Event, ExploreKind, ExploreSource, InstanceSettingsDialog,
+    ModpackDialog, VersionTab, ViewMode,
 };
 use crate::instances::{Instance, LoaderKind};
 use crate::modrinth;
@@ -1664,6 +1664,7 @@ fn worlds_tab(ui: &mut Ui, app: &mut App, inst: &Instance, inner_h: f32) {
 
 enum ExploreAction {
     Mode(ExploreKind),
+    Source(ExploreSource),
     Open(crate::modrinth::SearchHit),
     OpenFile {
         project_id: String,
@@ -1743,13 +1744,20 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
     egui::CentralPanel::default()
         .frame(egui::Frame::none().fill(BG).inner_margin(Margin::same(0.0)))
         .show(ctx, |ui| {
+            let needs_mods = app.explore.mode == ExploreKind::Mod;
             let targets: Vec<(String, String)> = app
                 .instances
                 .iter()
-                .filter(|i| i.is_modded())
+                .filter(|i| {
+                    if needs_mods {
+                        i.is_modded()
+                    } else {
+                        !i.mc_version.is_empty()
+                    }
+                })
                 .map(|i| (i.key.clone(), i.name.clone()))
                 .collect();
-            let target = app.mod_target_instance().cloned();
+            let target = app.explore_target_instance().cloned();
             let current_key = target.as_ref().map(|i| i.key.clone());
 
             egui::TopBottomPanel::top("explore_bar")
@@ -1765,14 +1773,40 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Explore").size(18.0).color(TEXT));
                         ui.add_space(8.0);
-                        if tab_button(ui, "Mods", app.explore.mode == ExploreKind::Mod).clicked() {
-                            act = Some(ExploreAction::Mode(ExploreKind::Mod));
+                        for kind in [
+                            ExploreKind::Mod,
+                            ExploreKind::Modpack,
+                            ExploreKind::ResourcePack,
+                            ExploreKind::ShaderPack,
+                        ] {
+                            if tab_button(ui, kind.label(), app.explore.mode == kind).clicked() {
+                                act = Some(ExploreAction::Mode(kind));
+                            }
                         }
-                        if tab_button(ui, "Modpacks", app.explore.mode == ExploreKind::Modpack).clicked() {
-                            act = Some(ExploreAction::Mode(ExploreKind::Modpack));
-                        }
+                        ui.add_space(4.0);
+                        egui::ComboBox::from_id_salt("explore_source")
+                            .width(150.0)
+                            .selected_text(
+                                RichText::new(format!(
+                                    "Source: {}",
+                                    app.explore.source.label()
+                                ))
+                                .size(12.5),
+                            )
+                            .show_ui(ui, |ui| {
+                                for src in
+                                    [ExploreSource::Modrinth, ExploreSource::CurseForge]
+                                {
+                                    if ui
+                                        .selectable_label(app.explore.source == src, src.label())
+                                        .clicked()
+                                    {
+                                        act = Some(ExploreAction::Source(src));
+                                    }
+                                }
+                            });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if app.explore.mode == ExploreKind::Mod && !targets.is_empty() {
+                            if app.explore.mode != ExploreKind::Modpack && !targets.is_empty() {
                                 let current_name = target
                                     .as_ref()
                                     .map(|i| i.name.clone())
@@ -1804,22 +1838,27 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(BG).inner_margin(Margin::same(16.0)))
                 .show_inside(ui, |ui| {
-                    let pack_mode = app.explore.mode == ExploreKind::Modpack;
+                    let kind = app.explore.mode;
+                    let source = app.explore.source;
+                    let pack_mode = kind == ExploreKind::Modpack;
                     let inst = if pack_mode { None } else { target.clone() };
                     if !pack_mode && inst.is_none() {
                         ui.add_space(80.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("No Fabric, Quilt or NeoForge instance yet.")
-                                    .size(15.0)
-                                    .color(TEXT_MUTED),
-                            );
+                            let (title, detail) = if kind == ExploreKind::Mod {
+                                (
+                                    "No Fabric, Quilt or NeoForge instance yet.",
+                                    "Mods need a Fabric, Quilt or NeoForge instance. Create one on the Instances page.",
+                                )
+                            } else {
+                                (
+                                    "No instance with a Minecraft version yet.",
+                                    "Resource packs and shader packs install into an instance. Create one on the Instances page.",
+                                )
+                            };
+                            ui.label(RichText::new(title).size(15.0).color(TEXT_MUTED));
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Mods need a Fabric, Quilt or NeoForge instance. Create one on the Instances page.")
-                                    .size(13.0)
-                                    .color(TEXT_DIM),
-                            );
+                            ui.label(RichText::new(detail).size(13.0).color(TEXT_DIM));
                             ui.add_space(12.0);
                             if btn_primary_icon(ui, BtnIcon::Plus, "Create Instance").clicked() {
                                 app.open_create_dialog();
@@ -1831,11 +1870,11 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                     ui.horizontal(|ui| {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut app.explore.query)
-                                .hint_text(if pack_mode {
-                                    "Search Modrinth for modpacks..."
-                                } else {
-                                    "Search Modrinth for mods..."
-                                })
+                                .hint_text(format!(
+                                    "Search {} for {}...",
+                                    source.label(),
+                                    kind.plural()
+                                ))
                                 .desired_width((ui.available_width() - 100.0).max(200.0)),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1847,9 +1886,10 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                     });
                     ui.add_space(6.0);
                     if let Some(inst) = &inst {
-                        ui.label(
-                            RichText::new(format!(
-                                "Showing mods for {}  |  Minecraft {}  |  {}",
+                        let line = if kind == ExploreKind::Mod {
+                            format!(
+                                "Showing mods from {} for {}  |  Minecraft {}  |  {}",
+                                source.label(),
                                 inst.name,
                                 if inst.mc_version.is_empty() {
                                     "(any)"
@@ -1857,15 +1897,28 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                                     &inst.mc_version
                                 },
                                 mod_loader_label(inst)
-                            ))
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
+                            )
+                        } else {
+                            format!(
+                                "Showing {} from {} for {}  |  Minecraft {}",
+                                kind.plural(),
+                                source.label(),
+                                inst.name,
+                                if inst.mc_version.is_empty() {
+                                    "(any)"
+                                } else {
+                                    &inst.mc_version
+                                }
+                            )
+                        };
+                        ui.label(RichText::new(line).size(12.5).color(TEXT_MUTED));
                     } else {
                         ui.label(
-                            RichText::new(
-                                "Showing modpacks from Modrinth. Install downloads the pack and creates a new instance.",
-                            )
+                            RichText::new(format!(
+                                "Showing {} from {}. Install downloads the pack and creates a new instance.",
+                                kind.plural(),
+                                source.label()
+                            ))
                             .size(12.5)
                             .color(TEXT_MUTED),
                         );
@@ -1904,7 +1957,7 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                             }
                             if loading {
                                 ui.label(
-                                    RichText::new("Searching Modrinth...")
+                                    RichText::new(format!("Searching {}...", source.label()))
                                         .size(13.0)
                                         .color(TEXT_MUTED),
                                 );
@@ -1919,21 +1972,26 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                             if !loading && error.is_none() {
                                 if searched && results.is_empty() {
                                     ui.label(
-                                        RichText::new(if pack_mode {
-                                            "No modpacks found. Try another search."
-                                        } else {
-                                            "No mods found. Try another search or check the instance version and loader."
-                                        })
+                                        RichText::new(format!(
+                                            "No {} found. Try another search{}.",
+                                            kind.plural(),
+                                            if pack_mode {
+                                                " or check the other source"
+                                            } else {
+                                                " or check the instance version and loader"
+                                            }
+                                        ))
                                         .size(13.0)
                                         .color(TEXT_MUTED),
                                     );
                                 } else if !results.is_empty() {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Top {} of {} {}",
+                                            "Top {} of {} {} on {}",
                                             results.len(),
                                             format_count(total),
-                                            if pack_mode { "modpacks" } else { "mods" }
+                                            kind.plural(),
+                                            source.label()
                                         ))
                                         .size(12.0)
                                         .color(TEXT_DIM),
@@ -1980,6 +2038,16 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
         }
         Some(ExploreAction::Mode(kind)) => {
             app.explore.mode = kind;
+            app.explore.results.clear();
+            app.explore.total = 0;
+            app.explore.searched = false;
+            app.explore.loading = false;
+            app.explore.error = None;
+            app.explore.open = None;
+            app.explore_search();
+        }
+        Some(ExploreAction::Source(src)) => {
+            app.explore.source = src;
             app.explore.results.clear();
             app.explore.total = 0;
             app.explore.searched = false;
@@ -2173,7 +2241,7 @@ fn explore_project_ui(
     }
     if open.versions.is_empty() {
         ui.label(
-            RichText::new("No version of this mod matches the instance version and loader.")
+            RichText::new("No matching versions found for this instance.")
                 .size(13.0)
                 .color(TEXT_MUTED),
         );
@@ -2207,23 +2275,32 @@ fn explore_project_ui(
                                     .size(14.5)
                                     .color(TEXT),
                             );
-                            let meta_line = if open.loader == "modpack" {
-                                format!(
+                            let meta_line = match open.loader.as_str() {
+                                "modpack" => format!(
                                     "{}  |  Modpack",
                                     if mc.is_empty() { "-".to_string() } else { mc }
-                                )
-                            } else {
-                                let loader_label = match open.loader.as_str() {
-                                    "fabric" => "Fabric",
-                                    "quilt" => "Quilt",
-                                    _ => "NeoForge",
-                                };
-                                format!(
-                                    "{}  |  {} {}",
-                                    if mc.is_empty() { "-".to_string() } else { mc },
-                                    open.mc,
-                                    loader_label
-                                )
+                                ),
+                                "resourcepack" => format!(
+                                    "{}  |  Resource Pack",
+                                    if mc.is_empty() { "-".to_string() } else { mc }
+                                ),
+                                "shader" => format!(
+                                    "{}  |  Shader Pack",
+                                    if mc.is_empty() { "-".to_string() } else { mc }
+                                ),
+                                _ => {
+                                    let loader_label = match open.loader.as_str() {
+                                        "fabric" => "Fabric",
+                                        "quilt" => "Quilt",
+                                        _ => "NeoForge",
+                                    };
+                                    format!(
+                                        "{}  |  {} {}",
+                                        if mc.is_empty() { "-".to_string() } else { mc },
+                                        open.mc,
+                                        loader_label
+                                    )
+                                }
                             };
                             ui.label(RichText::new(meta_line).size(12.0).color(TEXT_MUTED));
                         },
@@ -2294,10 +2371,11 @@ fn explore_project_ui(
             }
         }
         ui.add_space(4.0);
-        let hint = if open.loader == "modpack" {
-            "Click a version to download the modpack and install it into a new instance."
-        } else {
-            "Click a version to choose the file and install it. Missing dependencies are added at their latest version."
+        let hint = match open.loader.as_str() {
+            "modpack" => "Click a version to download the modpack and install it into a new instance.",
+            "resourcepack" => "Click a version to choose the file and install it into the resourcepacks folder.",
+            "shader" => "Click a version to choose the file and install it into the shaderpacks folder.",
+            _ => "Click a version to choose the file and install it. Missing dependencies are added at their latest version.",
         };
         ui.label(RichText::new(hint).size(12.0).color(TEXT_DIM));
     }
@@ -2406,7 +2484,13 @@ fn tasks_popup(ctx: &egui::Context, app: &mut App) {
 fn mod_file_dialog(ctx: &egui::Context, app: &mut App, d: &mut crate::app::ModFileDialog) {
     let mut submit = false;
     let mut cancel = false;
-    egui::Window::new("Install mod")
+    let window_title = match d.kind {
+        ExploreKind::Mod => "Install mod",
+        ExploreKind::ResourcePack => "Install resource pack",
+        ExploreKind::ShaderPack => "Install shader pack",
+        ExploreKind::Modpack => "Install modpack",
+    };
+    egui::Window::new(window_title)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2470,11 +2554,17 @@ fn mod_file_dialog(ctx: &egui::Context, app: &mut App, d: &mut crate::app::ModFi
             });
             ui.add_space(6.0);
             let target = app
-                .mod_target_instance()
+                .explore_target_instance()
                 .map(|i| i.name.clone())
                 .unwrap_or_else(|| "no instance".to_string());
+            let note = match d.kind {
+                ExploreKind::Mod => "Missing dependencies are added at their latest version.",
+                ExploreKind::ResourcePack => "The zip file goes into the resourcepacks folder.",
+                ExploreKind::ShaderPack => "The zip file goes into the shaderpacks folder.",
+                ExploreKind::Modpack => "The modpack goes into a new instance.",
+            };
             ui.label(
-                RichText::new(format!("Install to: {target}   |   Missing dependencies are added at their latest version."))
+                RichText::new(format!("Install to: {target}   |   {note}"))
                     .size(12.0)
                     .color(TEXT_MUTED),
             );

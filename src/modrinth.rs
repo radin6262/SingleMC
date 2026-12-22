@@ -295,7 +295,7 @@ pub fn write_installed(mods_dir: &Path, list: &[InstalledMod]) {
     }
 }
 
-fn record_installed(mods_dir: &Path, v: &ModVersion, filename: &str) {
+pub(crate) fn record_installed(mods_dir: &Path, v: &ModVersion, filename: &str) {
     let mut list = read_installed(mods_dir);
     list.retain(|m| m.project_id != v.project_id);
     list.push(InstalledMod {
@@ -313,7 +313,7 @@ fn record_installed(mods_dir: &Path, v: &ModVersion, filename: &str) {
 }
 
 /// Remove the other jar files of the same project before a new version goes in.
-fn remove_previous(mods_dir: &Path, project_id: &str, keep: &str) {
+pub(crate) fn remove_previous(mods_dir: &Path, project_id: &str, keep: &str) {
     let mut list = read_installed(mods_dir);
     let before = list.len();
     list.retain(|m| {
@@ -503,7 +503,7 @@ fn primary_file(v: &ModVersion) -> Option<&ModFile> {
         .filter(|f| !f.url.is_empty() && !f.filename.is_empty())
 }
 
-fn safe_filename(name: &str) -> String {
+pub(crate) fn safe_filename(name: &str) -> String {
     name.chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
@@ -617,6 +617,47 @@ pub fn install_version_progress(
         )?;
     }
     Ok(saved)
+}
+
+/// Download one file of a version into a folder, with no mod records and
+/// no dependency lookup. Used for resource packs and shader packs.
+pub fn install_file_only_progress(
+    client: &reqwest::blocking::Client,
+    version: &ModVersion,
+    dest_dir: &Path,
+    file_choice: Option<(usize, String)>,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<Vec<String>, String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Cannot create folder ({}): {e}", dest_dir.display()))?;
+    let chosen = match file_choice {
+        Some((i, name)) => version
+            .files
+            .get(i)
+            .map(|f| (f.clone(), safe_filename(&name)))
+            .filter(|(_, n)| !n.is_empty()),
+        None => primary_file(version).map(|f| (f.clone(), safe_filename(&f.filename))),
+    };
+    let Some((file, name)) = chosen else {
+        return Err("This version has no file.".to_string());
+    };
+    let label = format!("Downloading {name}");
+    http::download_one_progress(
+        client,
+        &Job {
+            url: file.url.clone(),
+            dest: dest_dir.join(&name),
+            sha1: file.hashes.get("sha1").cloned(),
+        },
+        &mut |done, tot| {
+            let f = match tot {
+                Some(t) if t > 0 => done as f32 / t as f32,
+                _ => 0.0,
+            };
+            progress(&label, f.clamp(0.0, 1.0));
+        },
+    )?;
+    Ok(vec![name])
 }
 
 /// Download the primary file of the version and its required dependencies.
