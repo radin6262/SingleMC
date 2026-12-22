@@ -49,9 +49,22 @@ pub fn install_profile(
     tx: &Sender<Event>,
     key: &str,
 ) -> Result<String, String> {
-    let url = format!("https://meta.fabricmc.net/v2/versions/loader/{mc}/{loader}/profile/json");
+    install_profile_from(dirs, client, mc, loader, tx, key, "https://meta.fabricmc.net/v2")
+}
+
+/// Same as `install_profile`, with a custom meta server (used for Quilt).
+pub fn install_profile_from(
+    dirs: &Dirs,
+    client: &reqwest::blocking::Client,
+    mc: &str,
+    loader: &str,
+    tx: &Sender<Event>,
+    key: &str,
+    meta_url: &str,
+) -> Result<String, String> {
+    let url = format!("{meta_url}/versions/loader/{mc}/{loader}/profile/json");
     let text = http::fetch_text(client, &url)?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("Bad Fabric profile: {e}"))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("Bad loader profile: {e}"))?;
     let id = v
         .get("id")
         .and_then(|x| x.as_str())

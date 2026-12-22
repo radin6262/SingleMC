@@ -5,7 +5,8 @@ use eframe::egui::{
 
 use crate::accounts;
 use crate::app::{
-    Action, App, CreateDialog, Dialog, Event, InstanceSettingsDialog, ViewMode,
+    Action, App, CreateDialog, Dialog, Event, ExploreKind, InstanceSettingsDialog, ModpackDialog,
+    VersionTab, ViewMode,
 };
 use crate::instances::{Instance, LoaderKind};
 use crate::modrinth;
@@ -967,10 +968,22 @@ fn short_text(s: &str, max_chars: usize) -> String {
 fn loader_text(inst: &Instance) -> String {
     if inst.is_fabric() {
         format!("Fabric loader {}", inst.fabric_loader)
+    } else if inst.is_quilt() {
+        format!("Quilt loader {}", inst.quilt_loader)
     } else if inst.is_neoforge() {
         format!("NeoForge {}", inst.neoforge_version)
     } else {
         "Vanilla".to_string()
+    }
+}
+
+fn mod_loader_label(inst: &Instance) -> &'static str {
+    if inst.is_quilt() {
+        "Quilt"
+    } else if inst.is_neoforge() {
+        "NeoForge"
+    } else {
+        "Fabric"
     }
 }
 
@@ -1027,6 +1040,12 @@ fn instances_page(ctx: &egui::Context, app: &mut App) {
                                 .clicked()
                             {
                                 app.open_create_dialog();
+                            }
+                            if btn_secondary(ui, "Import Modpack")
+                                .on_hover_text("Install a Modrinth modpack (.mrpack)")
+                                .clicked()
+                            {
+                                app.open_modpack_picker();
                             }
                             let current = match app.view_mode {
                                 ViewMode::Cards => "View: Cards",
@@ -1263,6 +1282,8 @@ fn instances_list(ui: &mut Ui, app: &mut App) {
                     "Version not selected".to_string()
                 } else if inst.is_fabric() {
                     format!("Minecraft {}  |  Fabric loader {}", inst.mc_version, inst.fabric_loader)
+                } else if inst.is_quilt() {
+                    format!("Minecraft {}  |  Quilt loader {}", inst.mc_version, inst.quilt_loader)
                 } else if inst.is_neoforge() {
                     format!("Minecraft {}  |  NeoForge {}", inst.mc_version, inst.neoforge_version)
                 } else {
@@ -1379,6 +1400,9 @@ fn central(ctx: &egui::Context, app: &mut App) {
                             if btn_info(ui, "Instance Settings").clicked() {
                                 app.open_instance_settings(&key);
                             }
+                            if btn_danger_small(ui, "Delete").clicked() {
+                                app.dialog = Dialog::Delete { key: key.clone() };
+                            }
                         });
                     });
                 });
@@ -1401,6 +1425,10 @@ fn central(ctx: &egui::Context, app: &mut App) {
                             app.tab = 1;
                             app.load_worlds();
                         }
+                        if tab_button(ui, "Mods", app.tab == 2).clicked() {
+                            app.tab = 2;
+                            app.load_mods();
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if app.tab == 0 {
                                 if btn_secondary_small(ui, "Clear").clicked() {
@@ -1408,8 +1436,12 @@ fn central(ctx: &egui::Context, app: &mut App) {
                                         dq.clear();
                                     }
                                 }
-                            } else if btn_secondary_small(ui, "Open Worlds Folder").clicked() {
-                                crate::app::open_path(&inst.saves_dir());
+                            } else if app.tab == 1 {
+                                if btn_secondary_small(ui, "Open Worlds Folder").clicked() {
+                                    crate::app::open_path(&inst.saves_dir());
+                                }
+                            } else if btn_secondary_small(ui, "Open Mods Folder").clicked() {
+                                crate::app::open_path(&modrinth::mods_dir(&inst));
                             }
                         });
                     });
@@ -1513,11 +1545,65 @@ fn central(ctx: &egui::Context, app: &mut App) {
                                         }
                                     });
                             });
-                    } else {
+                    } else if app.tab == 1 {
                         worlds_tab(ui, app, &inst, inner_h);
+                    } else {
+                        mods_tab(ui, app, &inst, inner_h);
                     }
                 });
         });
+}
+
+fn mods_tab(ui: &mut Ui, app: &mut App, inst: &Instance, inner_h: f32) {
+    if app.mods_for.as_deref() != Some(inst.key.as_str()) {
+        app.load_mods();
+    }
+    let mut remove: Option<String> = None;
+    egui::Frame::none()
+        .fill(BG)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_min_height(inner_h);
+            ui.set_max_height(inner_h);
+            egui::ScrollArea::vertical()
+                .id_salt("mods_scroll")
+                .max_height(inner_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if app.mods.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No mods installed in this instance. Use Explore to download mods.",
+                            )
+                            .size(13.0)
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                    for m in &app.mods {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(m.title.as_str()).size(14.0).color(TEXT));
+                                let mut sub = m.filename.clone();
+                                if !m.version.is_empty() {
+                                    sub.push_str(&format!("  |  {}", m.version));
+                                }
+                                ui.label(RichText::new(sub).size(11.5).color(TEXT_MUTED));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if btn_danger_small(ui, "Remove").clicked() {
+                                    remove = Some(m.filename.clone());
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+        });
+    if let Some(f) = remove {
+        app.remove_mod(&inst.key, &f);
+    }
 }
 
 fn worlds_tab(ui: &mut Ui, app: &mut App, inst: &Instance, inner_h: f32) {
@@ -1577,6 +1663,7 @@ fn worlds_tab(ui: &mut Ui, app: &mut App, inst: &Instance, inner_h: f32) {
 // ---------- explore page (Modrinth) ----------
 
 enum ExploreAction {
+    Mode(ExploreKind),
     Open(crate::modrinth::SearchHit),
     OpenFile {
         project_id: String,
@@ -1659,7 +1746,7 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
             let targets: Vec<(String, String)> = app
                 .instances
                 .iter()
-                .filter(|i| i.is_fabric() || i.is_neoforge())
+                .filter(|i| i.is_modded())
                 .map(|i| (i.key.clone(), i.name.clone()))
                 .collect();
             let target = app.mod_target_instance().cloned();
@@ -1677,8 +1764,15 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                 .show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Explore").size(18.0).color(TEXT));
+                        ui.add_space(8.0);
+                        if tab_button(ui, "Mods", app.explore.mode == ExploreKind::Mod).clicked() {
+                            act = Some(ExploreAction::Mode(ExploreKind::Mod));
+                        }
+                        if tab_button(ui, "Modpacks", app.explore.mode == ExploreKind::Modpack).clicked() {
+                            act = Some(ExploreAction::Mode(ExploreKind::Modpack));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !targets.is_empty() {
+                            if app.explore.mode == ExploreKind::Mod && !targets.is_empty() {
                                 let current_name = target
                                     .as_ref()
                                     .map(|i| i.name.clone())
@@ -1710,17 +1804,19 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(BG).inner_margin(Margin::same(16.0)))
                 .show_inside(ui, |ui| {
-                    let Some(inst) = target.clone() else {
+                    let pack_mode = app.explore.mode == ExploreKind::Modpack;
+                    let inst = if pack_mode { None } else { target.clone() };
+                    if !pack_mode && inst.is_none() {
                         ui.add_space(80.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("No Fabric or NeoForge instance yet.")
+                                RichText::new("No Fabric, Quilt or NeoForge instance yet.")
                                     .size(15.0)
                                     .color(TEXT_MUTED),
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Mods need a Fabric or NeoForge instance. Create one on the Instances page.")
+                                RichText::new("Mods need a Fabric, Quilt or NeoForge instance. Create one on the Instances page.")
                                     .size(13.0)
                                     .color(TEXT_DIM),
                             );
@@ -1730,12 +1826,16 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                             }
                         });
                         return;
-                    };
+                    }
 
                     ui.horizontal(|ui| {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut app.explore.query)
-                                .hint_text("Search Modrinth for mods...")
+                                .hint_text(if pack_mode {
+                                    "Search Modrinth for modpacks..."
+                                } else {
+                                    "Search Modrinth for mods..."
+                                })
                                 .desired_width((ui.available_width() - 100.0).max(200.0)),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1746,20 +1846,30 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Showing mods for {}  |  Minecraft {}  |  {}",
-                            inst.name,
-                            if inst.mc_version.is_empty() {
-                                "(any)"
-                            } else {
-                                &inst.mc_version
-                            },
-                            if inst.is_fabric() { "Fabric" } else { "NeoForge" }
-                        ))
-                        .size(12.5)
-                        .color(TEXT_MUTED),
-                    );
+                    if let Some(inst) = &inst {
+                        ui.label(
+                            RichText::new(format!(
+                                "Showing mods for {}  |  Minecraft {}  |  {}",
+                                inst.name,
+                                if inst.mc_version.is_empty() {
+                                    "(any)"
+                                } else {
+                                    &inst.mc_version
+                                },
+                                mod_loader_label(inst)
+                            ))
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Showing modpacks from Modrinth. Install downloads the pack and creates a new instance.",
+                            )
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                        );
+                    }
                     ui.add_space(6.0);
                     let (drect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 1.0),
@@ -1809,16 +1919,21 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
                             if !loading && error.is_none() {
                                 if searched && results.is_empty() {
                                     ui.label(
-                                        RichText::new("No mods found. Try another search or check the instance version and loader.")
-                                            .size(13.0)
-                                            .color(TEXT_MUTED),
+                                        RichText::new(if pack_mode {
+                                            "No modpacks found. Try another search."
+                                        } else {
+                                            "No mods found. Try another search or check the instance version and loader."
+                                        })
+                                        .size(13.0)
+                                        .color(TEXT_MUTED),
                                     );
                                 } else if !results.is_empty() {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Top {} of {} mods",
+                                            "Top {} of {} {}",
                                             results.len(),
-                                            format_count(total)
+                                            format_count(total),
+                                            if pack_mode { "modpacks" } else { "mods" }
                                         ))
                                         .size(12.0)
                                         .color(TEXT_DIM),
@@ -1857,7 +1972,21 @@ fn explore_page(ctx: &egui::Context, app: &mut App) {
             title,
             version,
         }) => {
-            app.open_mod_file_dialog(&project_id, &title, version);
+            if app.explore.mode == ExploreKind::Modpack {
+                app.download_modpack(&project_id, &title, version);
+            } else {
+                app.open_mod_file_dialog(&project_id, &title, version);
+            }
+        }
+        Some(ExploreAction::Mode(kind)) => {
+            app.explore.mode = kind;
+            app.explore.results.clear();
+            app.explore.total = 0;
+            app.explore.searched = false;
+            app.explore.loading = false;
+            app.explore.error = None;
+            app.explore.open = None;
+            app.explore_search();
         }
         None => {}
     }
@@ -2078,16 +2207,25 @@ fn explore_project_ui(
                                     .size(14.5)
                                     .color(TEXT),
                             );
-                            ui.label(
-                                RichText::new(format!(
+                            let meta_line = if open.loader == "modpack" {
+                                format!(
+                                    "{}  |  Modpack",
+                                    if mc.is_empty() { "-".to_string() } else { mc }
+                                )
+                            } else {
+                                let loader_label = match open.loader.as_str() {
+                                    "fabric" => "Fabric",
+                                    "quilt" => "Quilt",
+                                    _ => "NeoForge",
+                                };
+                                format!(
                                     "{}  |  {} {}",
                                     if mc.is_empty() { "-".to_string() } else { mc },
                                     open.mc,
-                                    if open.loader == "fabric" { "Fabric" } else { "NeoForge" }
-                                ))
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                            );
+                                    loader_label
+                                )
+                            };
+                            ui.label(RichText::new(meta_line).size(12.0).color(TEXT_MUTED));
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2156,11 +2294,12 @@ fn explore_project_ui(
             }
         }
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Click a version to choose the file and install it. Required dependencies are downloaded too.")
-                .size(12.0)
-                .color(TEXT_DIM),
-        );
+        let hint = if open.loader == "modpack" {
+            "Click a version to download the modpack and install it into a new instance."
+        } else {
+            "Click a version to choose the file and install it. Missing dependencies are added at their latest version."
+        };
+        ui.label(RichText::new(hint).size(12.0).color(TEXT_DIM));
     }
 }
 
@@ -2335,7 +2474,7 @@ fn mod_file_dialog(ctx: &egui::Context, app: &mut App, d: &mut crate::app::ModFi
                 .map(|i| i.name.clone())
                 .unwrap_or_else(|| "no instance".to_string());
             ui.label(
-                RichText::new(format!("Install to: {target}   |   Required dependencies are added too."))
+                RichText::new(format!("Install to: {target}   |   Missing dependencies are added at their latest version."))
                     .size(12.0)
                     .color(TEXT_MUTED),
             );
@@ -2357,6 +2496,90 @@ fn mod_file_dialog(ctx: &egui::Context, app: &mut App, d: &mut crate::app::ModFi
     }
 }
 
+fn modpack_dialog(ctx: &egui::Context, app: &mut App, d: &mut ModpackDialog) {
+    let mut submit = false;
+    let mut cancel = false;
+    egui::Window::new("Install Modpack")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(500.0)
+        .show(ctx, |ui| {
+            ui.add_space(4.0);
+            group_box(ui, "Modpack", |ui| {
+                egui::Grid::new("pack_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("File:");
+                        let file = d
+                            .path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.label(RichText::new(file).size(13.0).color(TEXT_SOFT));
+                        ui.end_row();
+                        ui.label("Instance name:");
+                        ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("Minecraft:");
+                        ui.label(
+                            RichText::new(if d.mc_version.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                d.mc_version.clone()
+                            })
+                            .size(13.0)
+                            .color(TEXT_SOFT),
+                        );
+                        ui.end_row();
+                        ui.label("Mod loader:");
+                        let loader = if d.loader == LoaderKind::Vanilla {
+                            "Vanilla".to_string()
+                        } else {
+                            format!("{} {}", d.loader.label(), d.loader_version)
+                        };
+                        ui.label(RichText::new(loader).size(13.0).color(TEXT_SOFT));
+                        ui.end_row();
+                        ui.label("Files:");
+                        ui.label(RichText::new(d.files.to_string()).size(13.0).color(TEXT_SOFT));
+                        ui.end_row();
+                    });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "A new instance is created. The loader, pack files and overrides are downloaded into it.",
+                )
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if btn_primary_enabled(
+                    ui,
+                    !d.name.trim().is_empty() && !d.mc_version.is_empty(),
+                    "Install",
+                )
+                .clicked()
+                {
+                    submit = true;
+                }
+                if btn_secondary(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if submit {
+        let dlg = d.clone();
+        app.start_modpack_install(&dlg);
+    } else if cancel {
+        app.dialog = Dialog::None;
+    } else if matches!(app.dialog, Dialog::Modpack(_)) {
+        app.dialog = Dialog::Modpack(d.clone());
+    }
+}
+
 // ---------- dialogs ----------
 
 fn dialogs(ctx: &egui::Context, app: &mut App) {
@@ -2364,6 +2587,7 @@ fn dialogs(ctx: &egui::Context, app: &mut App) {
         Dialog::None => {}
         Dialog::Create(mut d) => create_dialog(ctx, app, &mut d),
         Dialog::ModFile(mut d) => mod_file_dialog(ctx, app, &mut d),
+        Dialog::Modpack(mut d) => modpack_dialog(ctx, app, &mut d),
         Dialog::GlobalSettings(mut s) => settings_dialog(ctx, app, &mut s),
         Dialog::Accounts {
             mut input,
@@ -2373,6 +2597,12 @@ fn dialogs(ctx: &egui::Context, app: &mut App) {
         Dialog::InstanceSettings(mut dlg) => instance_settings_dialog(ctx, app, &mut dlg),
         Dialog::Delete { key } => delete_dialog(ctx, app, &key),
         Dialog::DeleteWorld { key, name, dir } => delete_world_dialog(ctx, app, &key, &name, &dir),
+        Dialog::CrashReport {
+            key,
+            title,
+            dir,
+            text,
+        } => crash_report_dialog(ctx, app, &key, &title, &dir, &text),
     }
 }
 
@@ -2421,12 +2651,30 @@ fn create_dialog(ctx: &egui::Context, app: &mut App, d: &mut CreateDialog) {
                         .width(108.0)
                         .selected_text(RichText::new(d.loader.label()).size(13.5))
                         .show_ui(ui, |ui| {
-                            for l in [LoaderKind::Vanilla, LoaderKind::Fabric, LoaderKind::NeoForge] {
+                            for l in [
+                                LoaderKind::Vanilla,
+                                LoaderKind::Fabric,
+                                LoaderKind::Quilt,
+                                LoaderKind::NeoForge,
+                            ] {
                                 if ui.selectable_label(d.loader == l, l.label()).clicked() {
                                     d.loader = l;
                                 }
                             }
                         });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (t, label) in [
+                        (VersionTab::Release, "Releases"),
+                        (VersionTab::Snapshot, "Snapshots"),
+                        (VersionTab::Old, "Old"),
+                        (VersionTab::All, "All"),
+                    ] {
+                        if tab_button(ui, label, d.version_tab == t).clicked() {
+                            d.version_tab = t;
+                        }
+                    }
                 });
                 ui.add_space(4.0);
                 egui::Frame::none()
@@ -2447,6 +2695,17 @@ fn create_dialog(ctx: &egui::Context, app: &mut App, d: &mut CreateDialog) {
                                         if !q.is_empty()
                                             && !v.id.to_lowercase().contains(&q)
                                         {
+                                            continue;
+                                        }
+                                        let kind_ok = match d.version_tab {
+                                            VersionTab::All => true,
+                                            VersionTab::Release => v.kind == "release",
+                                            VersionTab::Snapshot => v.kind == "snapshot",
+                                            VersionTab::Old => {
+                                                v.kind != "release" && v.kind != "snapshot"
+                                            }
+                                        };
+                                        if !kind_ok {
                                             continue;
                                         }
                                         shown += 1;
@@ -2488,6 +2747,7 @@ fn create_dialog(ctx: &egui::Context, app: &mut App, d: &mut CreateDialog) {
                     match d.loader {
                         LoaderKind::Vanilla => format!("{}  (Vanilla)", d.version),
                         LoaderKind::Fabric => format!("{}  with  Fabric loader", d.version),
+                        LoaderKind::Quilt => format!("{}  with  Quilt loader", d.version),
                         LoaderKind::NeoForge => format!("{}  with  NeoForge", d.version),
                     }
                 };
@@ -3040,7 +3300,12 @@ fn instance_settings_dialog(ctx: &egui::Context, app: &mut App, dlg: &mut Instan
                                     .width(220.0)
                                     .selected_text(RichText::new(dlg.loader.label()).size(13.5))
                                     .show_ui(ui, |ui| {
-                                        for l in [LoaderKind::Vanilla, LoaderKind::Fabric, LoaderKind::NeoForge] {
+                                        for l in [
+                                            LoaderKind::Vanilla,
+                                            LoaderKind::Fabric,
+                                            LoaderKind::Quilt,
+                                            LoaderKind::NeoForge,
+                                        ] {
                                             if ui.selectable_label(dlg.loader == l, l.label()).clicked() {
                                                 dlg.loader = l;
                                             }
@@ -3053,6 +3318,9 @@ fn instance_settings_dialog(ctx: &egui::Context, app: &mut App, dlg: &mut Instan
                             LoaderKind::Vanilla => format!("{}  (Vanilla)", dlg.mc_version),
                             LoaderKind::Fabric => {
                                 format!("{}  with  Fabric loader", dlg.mc_version)
+                            }
+                            LoaderKind::Quilt => {
+                                format!("{}  with  Quilt loader", dlg.mc_version)
                             }
                             LoaderKind::NeoForge => {
                                 format!("{}  with  NeoForge (newest version)", dlg.mc_version)
@@ -3154,6 +3422,67 @@ fn delete_dialog(ctx: &egui::Context, app: &mut App, key: &str) {
             });
         });
     if close && matches!(app.dialog, Dialog::Delete { .. }) {
+        app.dialog = Dialog::None;
+    }
+}
+
+fn crash_report_dialog(
+    ctx: &egui::Context,
+    app: &mut App,
+    _key: &str,
+    title: &str,
+    dir: &std::path::Path,
+    text: &str,
+) {
+    let mut close = false;
+    let mut open = false;
+    egui::Window::new("Minecraft Crashed")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .default_width(780.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(format!("Crash report: {title}"))
+                    .size(15.0)
+                    .color(TEXT),
+            );
+            ui.add_space(4.0);
+            egui::Frame::none()
+                .fill(BG)
+                .stroke(Stroke::new(1.0_f32, BORDER))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("crash_scroll")
+                        .max_height(400.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in text.lines() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line).monospace().size(12.5).color(TEXT_SOFT),
+                                    )
+                                    .selectable(true),
+                                );
+                            }
+                        });
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if btn_primary(ui, "Open Crash Reports Folder").clicked() {
+                    open = true;
+                }
+                if btn_secondary(ui, "Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+    if open {
+        crate::app::open_path(dir);
+    }
+    if close && matches!(app.dialog, Dialog::CrashReport { .. }) {
         app.dialog = Dialog::None;
     }
 }

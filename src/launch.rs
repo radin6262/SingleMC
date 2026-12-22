@@ -182,7 +182,7 @@ pub fn build_args(req: &LaunchRequest<'_>) -> Result<Vec<String>, String> {
         return Err("The version files are not installed. Run Install or repair in Instance Settings.".into());
     }
     // Make sure the mod loader profile json exists too.
-    if (inst.is_fabric() || inst.is_neoforge()) && !dirs.version_json(&profile_id).is_file() {
+    if inst.is_modded() && !dirs.version_json(&profile_id).is_file() {
         return Err(format!(
             "Mod loader profile {profile_id} is missing. Install the version again."
         ));
