@@ -2,6 +2,7 @@
 
 mod accounts;
 mod app;
+mod curseforge;
 mod fabric;
 mod http;
 mod instances;
